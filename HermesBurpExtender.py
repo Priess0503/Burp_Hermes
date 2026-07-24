@@ -70,7 +70,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
 
         tabs = JTabbedPane()
 
-        # ---------- Tab 1: تاریخچه ----------
+        # ---------- Tab 1: History ----------
         history_panel = JPanel(BorderLayout())
 
         self._history_model = DefaultListModel()
@@ -90,22 +90,22 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         split.setDividerLocation(300)
 
         top_bar = JPanel(FlowLayout(FlowLayout.LEFT))
-        clear_btn = JButton("پاک کردن تاریخچه")
+        clear_btn = JButton("Clear History")
         clear_btn.addActionListener(lambda e: self._clear_history())
         top_bar.add(clear_btn)
 
         history_panel.add(top_bar, BorderLayout.NORTH)
         history_panel.add(split, BorderLayout.CENTER)
 
-        tabs.addTab("تاریخچه", history_panel)
+        tabs.addTab("History", history_panel)
 
-        # ---------- Tab 2: پرامپت سفارشی ----------
+        # ---------- Tab 2: Custom Prompt ----------
         custom_panel = JPanel(BorderLayout())
 
         info_label = JLabel(
-            "<html>پرامپت دلخواه خودت رو بنویس. اگه تیک زیر فعال باشه، "
-            "محتوای آخرین درخواست/پاسخی که در Burp روی اون راست‌کلیک کردی "
-            "(یا انتخابش کردی) به‌صورت خودکار به پرامپت اضافه می‌شه.</html>")
+            "<html>Write your own prompt below. If the checkbox is checked, "
+            "the content of the last request/response you right-clicked "
+            "(or selected) in Burp will be automatically appended.</html>")
         info_label.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8))
 
         self._custom_prompt_area = JTextArea()
@@ -113,20 +113,20 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         self._custom_prompt_area.setWrapStyleWord(True)
         self._custom_prompt_area.setRows(12)
         custom_scroll = JScrollPane(self._custom_prompt_area)
-        custom_scroll.setBorder(BorderFactory.createTitledBorder("متن Prompt"))
+        custom_scroll.setBorder(BorderFactory.createTitledBorder("Prompt text"))
 
         options_bar = JPanel(FlowLayout(FlowLayout.LEFT))
         self._attach_request_checkbox = JCheckBox(
-            "پیوست کردن درخواست/پاسخ انتخاب‌شده در Burp", True)
+            "Attach selected request/response from Burp", True)
         options_bar.add(self._attach_request_checkbox)
 
         self._custom_status_label = JLabel(" ")
         options_bar.add(self._custom_status_label)
 
         run_bar = JPanel(FlowLayout(FlowLayout.RIGHT))
-        run_btn = JButton("\u25b6 اجرا با Hermes")
+        run_btn = JButton("\u25b6 Run with Hermes")
         run_btn.addActionListener(lambda e: self._run_async(self._do_custom_prompt))
-        clear_prompt_btn = JButton("پاک کردن متن")
+        clear_prompt_btn = JButton("Clear Text")
         clear_prompt_btn.addActionListener(
             lambda e: self._custom_prompt_area.setText(""))
         run_bar.add(clear_prompt_btn)
@@ -140,7 +140,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         custom_panel.add(custom_scroll, BorderLayout.CENTER)
         custom_panel.add(bottom_wrap, BorderLayout.SOUTH)
 
-        tabs.addTab("پرامپت سفارشی", custom_panel)
+        tabs.addTab("Custom Prompt", custom_panel)
 
         self._main_panel.add(tabs, BorderLayout.CENTER)
 
@@ -160,7 +160,7 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         idx = self._history_list.getSelectedIndex()
         if idx >= 0 and idx < len(self._history):
             ts, action, url, result = self._history[idx]
-            detail = "زمان: %s\nعملیات: %s\nURL: %s\n\n%s" % (ts, action, url, result)
+            detail = "Time: %s\nAction: %s\nURL: %s\n\n%s" % (ts, action, url, result)
             self._detail_area.setText(detail)
 
     def _set_custom_status(self, text):
@@ -186,9 +186,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         menu.append(self._make_menu_item("\U0001f4cb Hermes: Batch audit (multi-select)",
             lambda x: self._run_async(self._do_batch)))
 
-        # --- آیتم جدید: ارسال با پرامپت سفارشی ---
+        # --- New item: run with custom prompt ---
         menu.append(self._make_menu_item(
-            "\u270d\ufe0f Hermes: ذخیره این درخواست برای پرامپت سفارشی",
+            "\u270d\ufe0f Hermes: Save this request for custom prompt",
             lambda x: self._mark_for_custom_prompt()))
 
         return menu
@@ -200,17 +200,17 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
 
     def _mark_for_custom_prompt(self):
         """
-        درخواست انتخاب‌شده رو برای استفاده در تب «پرامپت سفارشی» نشون می‌کنه
-        و تب مربوطه رو باز می‌کنه تا کاربر متن خودش رو بنویسه.
+        Marks the selected request for use in the "Custom Prompt" tab
+        so the user can write their own text and use it there.
         """
         msgs = self._get_messages()
         if not msgs:
-            self._callbacks.printOutput("[!] هیچ درخواستی انتخاب نشده")
+            self._callbacks.printOutput("[!] No request selected")
             return
         url = self._extract_url(msgs[0])
-        self._set_custom_status("درخواست ذخیره شد: %s" % url[:60])
+        self._set_custom_status("Request saved: %s" % url[:60])
         self._callbacks.issueAlert(
-            "[Hermes] درخواست برای پرامپت سفارشی آماده شد. برو تب «پرامپت سفارشی».")
+            "[Hermes] Request ready for custom prompt. Go to the 'Custom Prompt' tab.")
 
     # ==================== Async execution (does not block Burp UI) ====================
 
@@ -548,14 +548,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
 
     def _do_custom_prompt(self):
         """
-        اجرای پرامپتی که خود کاربر در تب «پرامپت سفارشی» نوشته.
-        اگه چک‌باکس پیوست فعال باشه و یک درخواست هم قبلاً در Burp
-        انتخاب/راست‌کلیک شده باشه، محتوای اون درخواست هم به پرامپت اضافه می‌شه.
+        Runs the prompt the user wrote in the "Custom Prompt" tab.
+        If the attach checkbox is enabled and a request was previously
+        selected/right-clicked in Burp, that request's content is
+        appended to the prompt as well.
         """
         user_text = self._custom_prompt_area.getText()
         if not user_text or not user_text.strip():
-            self._callbacks.printOutput("[!] متن پرامپت خالی است")
-            self._set_custom_status("لطفاً ابتدا متن پرامپت را بنویسید.")
+            self._callbacks.printOutput("[!] Prompt text is empty")
+            self._set_custom_status("Please write the prompt text first.")
             return
 
         attach = self._attach_request_checkbox.isSelected()
@@ -584,12 +585,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
                         headers, content)
                 )
             else:
-                # کاربر خواسته پیوست بشه ولی چیزی انتخاب نشده -> فقط با متن خودش ادامه بده
+                # User wanted attachment but nothing is selected -> proceed with just their text
                 self._set_custom_status(
-                    "درخواستی در Burp انتخاب نشده بود؛ فقط با متن خودت ارسال شد.")
+                    "No request was selected in Burp; sent with your text only.")
                 prompt = user_text.strip()
         else:
             prompt = user_text.strip()
 
-        self._set_custom_status("در حال ارسال به Hermes ...")
-        self._run_in_terminal(prompt, "پرامپت سفارشی", url)
+        self._set_custom_status("Sending to Hermes ...")
+        self._run_in_terminal(prompt, "Custom Prompt", url)
