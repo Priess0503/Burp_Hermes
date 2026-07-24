@@ -1,27 +1,29 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
 """
-Hermes Burp Extender — 将 Hermes Agent 接入 Burpsuite
+Hermes Burp Extender — Connects the Hermes Agent to Burp Suite
 ======================================================
-右键菜单调用 Hermes CLI 进行安全分析、Payload 生成、SQLMap 优化、批量审计
+Right-click menu calls the Hermes CLI for security analysis, payload
+generation, SQLMap optimization, and batch auditing.
+New: a custom Prompt panel (write your own prompt, optionally attach
+the currently selected request).
 
-使用前提：
-  1. Hermes Agent 已安装并可 CLI 调用 (hermes chat -q "...")
-  2. Burp → Extender → Options → Python Environment 设置 Jython jar 路径
+Requirements:
+  1. Hermes Agent is installed and callable via CLI (hermes chat -q "...")
+  2. Burp -> Extender -> Options -> Python Environment: set the Jython jar path
 
-安装步骤：
-  Burp → Extender → Extensions → Add → Type: Python → 选本文件 → Next
-
-作者: 逍遥子大表哥 / Hermes Agent
+Install steps:
+  Burp -> Extender -> Extensions -> Add -> Type: Python -> select this file -> Next
 """
 
 from burp import IBurpExtender, IContextMenuFactory, ITab
 from javax.swing import (
     JMenuItem, JTextArea, JScrollPane, JPanel, JButton,
     JLabel, JTextField, JSplitPane, JTabbedPane, JList,
-    DefaultListModel, BorderFactory
+    DefaultListModel, BorderFactory, JCheckBox, BoxLayout,
+    SwingUtilities
 )
-from java.awt import BorderLayout
+from java.awt import BorderLayout, Dimension, FlowLayout
 from java.lang import Runtime
 from java.io import File, FileWriter
 import re
@@ -32,31 +34,28 @@ import threading
 
 class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
 
+    EXT_NAME = "Hermes"
+
+    # ==================== IBurpExtender interface ====================
+
     def registerExtenderCallbacks(self, callbacks):
         self._callbacks = callbacks
         self._helpers = callbacks.getHelpers()
-        callbacks.setExtensionName("Hermes Agent")
+        self._invocation = None
+        self._task_busy = False
+        self._history = []  # list of (ts, action, url, result)
 
-        # 历史记录存储
-        self._history = []  # [(timestamp, action, url, summary)]
+        callbacks.setExtensionName(self.EXT_NAME)
 
-        # 注册右键菜单
-        callbacks.registerContextMenuFactory(self)
-
-        # 创建 UI 面板
+        # Build the UI synchronously so it exists before addSuiteTab() runs
         self._build_ui()
 
-        # 添加自定义 Tab
+        callbacks.registerContextMenuFactory(self)
         callbacks.addSuiteTab(self)
 
-        callbacks.printOutput("[+] Hermes Agent 扩展已加载")
-        callbacks.printOutput("[+] 右键请求 → Hermes 分析/生成 Payload/SQLMap/批量审计")
-        callbacks.issueAlert("[Hermes] 扩展加载成功，可使用右键菜单")
+        callbacks.printOutput("[Hermes] Extension loaded.")
 
-        # 防止任务重复执行
-        self._task_busy = False
-
-    # ==================== ITab 接口 ====================
+    # ==================== ITab interface ====================
 
     def getTabCaption(self):
         return "Hermes"
@@ -64,41 +63,86 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
     def getUiComponent(self):
         return self._main_panel
 
-    # ==================== UI 构建 ====================
+    # ==================== UI construction ====================
 
     def _build_ui(self):
-        """构建 Hermes 历史记录面板"""
         self._main_panel = JPanel(BorderLayout())
 
-        # 顶部信息栏
-        top_panel = JPanel(BorderLayout())
-        title = JLabel("<html><b>Hermes Agent 分析记录</b>&nbsp;&nbsp;— 右键请求/响应即可调用</html>")
-        title.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8))
-        top_panel.add(title, BorderLayout.WEST)
+        tabs = JTabbedPane()
 
-        clear_btn = JButton("清空记录", actionPerformed=lambda x: self._clear_history())
-        top_panel.add(clear_btn, BorderLayout.EAST)
+        # ---------- Tab 1: History ----------
+        history_panel = JPanel(BorderLayout())
 
-        self._main_panel.add(top_panel, BorderLayout.NORTH)
-
-        # 历史列表
         self._history_model = DefaultListModel()
         self._history_list = JList(self._history_model)
-        scroll = JScrollPane(self._history_list)
-        scroll.setBorder(BorderFactory.createTitledBorder("分析历史"))
-        self._main_panel.add(scroll, BorderLayout.CENTER)
-
-        # 详情区域
-        self._detail_area = JTextArea(8, 80)
-        self._detail_area.setEditable(False)
-        detail_scroll = JScrollPane(self._detail_area)
-        detail_scroll.setBorder(BorderFactory.createTitledBorder("详情 / 结果"))
-        self._main_panel.add(detail_scroll, BorderLayout.SOUTH)
-
-        # 选中历史条目时显示详情
         self._history_list.addListSelectionListener(
-            lambda e: self._show_history_detail()
-        )
+            lambda e: self._show_history_detail())
+        history_scroll = JScrollPane(self._history_list)
+        history_scroll.setPreferredSize(Dimension(300, 400))
+
+        self._detail_area = JTextArea()
+        self._detail_area.setEditable(False)
+        self._detail_area.setLineWrap(True)
+        self._detail_area.setWrapStyleWord(True)
+        detail_scroll = JScrollPane(self._detail_area)
+
+        split = JSplitPane(JSplitPane.HORIZONTAL_SPLIT, history_scroll, detail_scroll)
+        split.setDividerLocation(300)
+
+        top_bar = JPanel(FlowLayout(FlowLayout.LEFT))
+        clear_btn = JButton("Clear History")
+        clear_btn.addActionListener(lambda e: self._clear_history())
+        top_bar.add(clear_btn)
+
+        history_panel.add(top_bar, BorderLayout.NORTH)
+        history_panel.add(split, BorderLayout.CENTER)
+
+        tabs.addTab("History", history_panel)
+
+        # ---------- Tab 2: Custom Prompt ----------
+        custom_panel = JPanel(BorderLayout())
+
+        info_label = JLabel(
+            "<html>Write your own prompt below. If the checkbox is checked, "
+            "the content of the last request/response you right-clicked "
+            "(or selected) in Burp will be automatically appended.</html>")
+        info_label.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8))
+
+        self._custom_prompt_area = JTextArea()
+        self._custom_prompt_area.setLineWrap(True)
+        self._custom_prompt_area.setWrapStyleWord(True)
+        self._custom_prompt_area.setRows(12)
+        custom_scroll = JScrollPane(self._custom_prompt_area)
+        custom_scroll.setBorder(BorderFactory.createTitledBorder("Prompt text"))
+
+        options_bar = JPanel(FlowLayout(FlowLayout.LEFT))
+        self._attach_request_checkbox = JCheckBox(
+            "Attach selected request/response from Burp", True)
+        options_bar.add(self._attach_request_checkbox)
+
+        self._custom_status_label = JLabel(" ")
+        options_bar.add(self._custom_status_label)
+
+        run_bar = JPanel(FlowLayout(FlowLayout.RIGHT))
+        run_btn = JButton("\u25b6 Run with Hermes")
+        run_btn.addActionListener(lambda e: self._run_async(self._do_custom_prompt))
+        clear_prompt_btn = JButton("Clear Text")
+        clear_prompt_btn.addActionListener(
+            lambda e: self._custom_prompt_area.setText(""))
+        run_bar.add(clear_prompt_btn)
+        run_bar.add(run_btn)
+
+        bottom_wrap = JPanel(BorderLayout())
+        bottom_wrap.add(options_bar, BorderLayout.NORTH)
+        bottom_wrap.add(run_bar, BorderLayout.SOUTH)
+
+        custom_panel.add(info_label, BorderLayout.NORTH)
+        custom_panel.add(custom_scroll, BorderLayout.CENTER)
+        custom_panel.add(bottom_wrap, BorderLayout.SOUTH)
+
+        tabs.addTab("Custom Prompt", custom_panel)
+
+        self._main_panel.add(tabs, BorderLayout.CENTER)
 
     def _clear_history(self):
         self._history_model.clear()
@@ -106,41 +150,46 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         self._detail_area.setText("")
 
     def _add_history(self, action, url, result):
-        timestamp = time.strftime("%H:%M:%S")
-        short_url = (url[:60] + "..") if len(url) > 60 else url
-        display = "[%s] %s | %s" % (timestamp, action, short_url)
-        self._history_model.addElement(display)
-        self._history.append((timestamp, action, url, result))
-        # 自动选中最新一条
-        idx = self._history_model.size() - 1
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._history.append((ts, action, url, result))
+        self._history_model.addElement("[%s] %s — %s" % (ts, action, url[:50]))
+        idx = self._history_model.getSize() - 1
         self._history_list.setSelectedIndex(idx)
 
     def _show_history_detail(self):
         idx = self._history_list.getSelectedIndex()
         if idx >= 0 and idx < len(self._history):
             ts, action, url, result = self._history[idx]
-            detail = "时间: %s\n操作: %s\nURL: %s\n\n%s" % (ts, action, url, result)
+            detail = "Time: %s\nAction: %s\nURL: %s\n\n%s" % (ts, action, url, result)
             self._detail_area.setText(detail)
+
+    def _set_custom_status(self, text):
+        SwingUtilities.invokeLater(lambda: self._custom_status_label.setText(text))
 
     # ==================== IContextMenuFactory ====================
 
     def createMenuItems(self, invocation):
-        """创建右键菜单"""
+        """Build the context (right-click) menu."""
         self._invocation = invocation
         menu = []
 
-        # --- 单请求菜单 ---
-        menu.append(self._make_menu_item("\U0001f50d Hermes 分析此请求",
+        # --- single-request menu items ---
+        menu.append(self._make_menu_item("\U0001f50d Hermes: Analyze this request",
             lambda x: self._run_async(self._do_analyze)))
 
-        menu.append(self._make_menu_item("\U0001f3af Hermes 生成测试 Payload",
+        menu.append(self._make_menu_item("\U0001f3af Hermes: Generate test payload",
             lambda x: self._run_async(self._do_payload)))
 
-        menu.append(self._make_menu_item("\U0001f9ea Hermes SQLMap 优化分析",
+        menu.append(self._make_menu_item("\U0001f9ea Hermes: SQLMap optimization",
             lambda x: self._run_async(self._do_sqlmap)))
 
-        menu.append(self._make_menu_item("\U0001f4cb Hermes 批量审计（多选）",
+        menu.append(self._make_menu_item("\U0001f4cb Hermes: Batch audit (multi-select)",
             lambda x: self._run_async(self._do_batch)))
+
+        # --- New item: run with custom prompt ---
+        menu.append(self._make_menu_item(
+            "\u270d\ufe0f Hermes: Save this request for custom prompt",
+            lambda x: self._mark_for_custom_prompt()))
 
         return menu
 
@@ -149,11 +198,25 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         item.addActionListener(handler)
         return item
 
-    # ==================== 异步执行（不卡 Burp UI） ====================
+    def _mark_for_custom_prompt(self):
+        """
+        Marks the selected request for use in the "Custom Prompt" tab
+        so the user can write their own text and use it there.
+        """
+        msgs = self._get_messages()
+        if not msgs:
+            self._callbacks.printOutput("[!] No request selected")
+            return
+        url = self._extract_url(msgs[0])
+        self._set_custom_status("Request saved: %s" % url[:60])
+        self._callbacks.issueAlert(
+            "[Hermes] Request ready for custom prompt. Go to the 'Custom Prompt' tab.")
+
+    # ==================== Async execution (does not block Burp UI) ====================
 
     def _run_async(self, task_fn):
         if self._task_busy:
-            self._callbacks.printOutput("[Hermes] 已有任务在运行，请等待完成")
+            self._callbacks.printOutput("[Hermes] A task is already running, please wait")
             return
         self._task_busy = True
         t = threading.Thread(target=lambda: self._safe_run(task_fn))
@@ -164,15 +227,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         try:
             fn()
         except Exception as e:
-            self._callbacks.printError("[Hermes] 执行出错: " + str(e))
-            self._callbacks.issueAlert("[Hermes] \u2716 分析出错: " + str(e)[:80])
+            self._callbacks.printError("[Hermes] Execution error: " + str(e))
+            self._callbacks.issueAlert("[Hermes] \u2716 Error: " + str(e)[:80])
         finally:
             self._task_busy = False
 
-    # ==================== 请求提取 ====================
+    # ==================== Request extraction ====================
 
     def _get_messages(self):
-        """获取当前选中的消息列表"""
+        """Get the currently selected message list."""
         inv = self._invocation
         if not inv:
             return []
@@ -180,14 +243,12 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         return msgs if msgs else []
 
     def _get_request_text(self, msg):
-        """提取请求原文"""
         req = msg.getRequest()
         if req:
             return self._helpers.bytesToString(req)
         return ""
 
     def _get_response_text(self, msg):
-        """提取响应原文（前 3000 字符）"""
         resp = msg.getResponse()
         if resp:
             text = self._helpers.bytesToString(resp)
@@ -195,10 +256,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         return ""
 
     def _extract_url(self, msg):
-        """从请求中提取 URL"""
         req = msg.getRequest()
         if not req:
-            return "未知"
+            return "unknown"
         info = self._helpers.analyzeRequest(msg)
         return str(info.getUrl())
 
@@ -210,7 +270,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         return str(info.getMethod())
 
     def _extract_params(self, msg):
-        """提取参数列表"""
         req = msg.getRequest()
         if not req:
             return []
@@ -219,13 +278,11 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         return [str(p.getName()) + "=" + str(p.getValue())[:50] for p in params]
 
     def _extract_headers(self, msg):
-        """提取关键 Headers"""
         req = msg.getRequest()
         if not req:
             return ""
         info = self._helpers.analyzeRequest(msg)
         headers = info.getHeaders()
-        # 只保留关键头
         important = [h for h in headers if any(
             h.lower().startswith(x) for x in [
                 "host", "cookie", "authorization", "content-type",
@@ -234,7 +291,6 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         return "\n".join(important)
 
     def _get_context(self):
-        """判断当前选中的是请求还是响应"""
         inv = self._invocation
         if not inv:
             return "request"
@@ -244,10 +300,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
             return "request"
         return "response"
 
-    # ==================== 终端检测与启动 ====================
+    # ==================== Terminal detection & launch ====================
 
     def _detect_terminal(self):
-        """按优先级检测可用的终端模拟器"""
         terminals = [
             ("qterminal", ["qterminal", "-e"]),
             ("xfce4-terminal", ["xfce4-terminal", "-e"]),
@@ -261,23 +316,15 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
                 proc = Runtime.getRuntime().exec(["which", name])
                 proc.waitFor()
                 if proc.exitValue() == 0:
-                    self._callbacks.printOutput("[Hermes] 使用终端: " + name)
+                    self._callbacks.printOutput("[Hermes] Using terminal: " + name)
                     return cmd
             except Exception:
                 pass
-        # fallback
-        self._callbacks.printOutput("[Hermes] 未找到图形终端，回退到 xterm")
+        self._callbacks.printOutput("[Hermes] No graphical terminal found, falling back to xterm")
         return ["xterm", "-e"]
 
     def _run_in_terminal(self, prompt_text, action_label, url):
-        """
-        1. 将 prompt 写入临时文件
-        2. 生成 shell helper 脚本并启动终端
-        3. 后台等待终端关闭后记录历史
-        """
-        import os
         tmpdir = "/tmp/hermes_burp"
-        # 使用 Java File API 确保跨平台
         f = File(tmpdir)
         if not f.exists():
             f.mkdirs()
@@ -285,12 +332,10 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         ts = str(int(time.time() * 1000))
         prompt_file = "%s/prompt_%s.txt" % (tmpdir, ts)
 
-        # 写 prompt 文件（直接用 Java FileWriter 避免编码问题）
         fw = FileWriter(prompt_file)
         fw.write(prompt_text)
         fw.close()
 
-        # 写 helper 脚本（简洁 banner，URL 在 Burp 面板查看）
         script_file = "%s/run_%s.sh" % (tmpdir, ts)
         script_content = (
             "#!/bin/bash\n"
@@ -306,9 +351,9 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
             "EXITCODE=$?\n"
             "echo\n"
             "echo '============================================'\n"
-            "echo '  分析完成，进入交互模式，可继续向Hermes提问'\n"
-            "echo '  例如: 帮我生成这个参数的SQL注入payload'\n"
-            "echo '  例如: 这个漏洞怎么利用'\n"
+            "echo '  Done. Entering interactive mode, you can keep asking Hermes'\n"
+            "echo '  e.g.: generate a SQL injection payload for this parameter'\n"
+            "echo '  e.g.: how would I exploit this vulnerability'\n"
             "echo '============================================'\n"
             "echo\n"
             "hermes --continue\n"
@@ -318,41 +363,26 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         fw2.write(script_content)
         fw2.close()
 
-        # chmod +x
         Runtime.getRuntime().exec(["/bin/chmod", "+x", script_file]).waitFor()
 
-        # 检测终端并启动
         term_cmd = self._detect_terminal()
         cmd = term_cmd + [script_file]
         Runtime.getRuntime().exec(cmd)
 
-        # 记录操作到历史（结果在终端看）
-        self._add_history(action_label, url, "(实时输出见弹窗终端)")
+        self._add_history(action_label, url, "(see the popped-up terminal for live output)")
         self._callbacks.issueAlert("[Hermes] \u23f3 " + action_label + " ... " + url[:60])
 
-    # ==================== 功能核心 ====================
-
-    def _extract_prompt_vars(self, msg):
-        """从消息中提取公共变量"""
-        url = self._extract_url(msg)
-        method = self._extract_method(msg)
-        params = self._extract_params(msg)
-        headers = self._extract_headers(msg)
-        content = self._get_request_text(msg)
-        return url, method, params, headers, content
-
-    # ==================== Prompt 构建 ====================
+    # ==================== Prompt construction ====================
 
     def _build_prompt_for_hermes(self, system_role, user_content):
-        """拼接完整的 prompt"""
-        return "%s\n\n请求内容：\n```\n%s\n```" % (system_role, user_content)
+        return "%s\n\nRequest content:\n```\n%s\n```" % (system_role, user_content)
 
-    # ==================== 功能 1: 安全分析（弹终端） ====================
+    # ==================== Feature 1: Security Analysis ====================
 
     def _do_analyze(self):
         msgs = self._get_messages()
         if not msgs:
-            self._callbacks.printOutput("[!] 请先选中一个请求/响应")
+            self._callbacks.printOutput("[!] Please select a request/response first")
             return
 
         msg = msgs[0]
@@ -362,35 +392,32 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         headers = self._extract_headers(msg)
 
         context = self._get_context()
-        if context == "response":
-            content = self._get_response_text(msg)
-        else:
-            content = self._get_request_text(msg)
+        content = self._get_response_text(msg) if context == "response" else self._get_request_text(msg)
 
         prompt = self._build_prompt_for_hermes(
-            "你是安全测试专家。分析以下HTTP请求，给出：\n"
-            "1. 该端点可能存在哪些安全漏洞（SQL注入、XSS、SSRF、LFI、命令注入、IDOR等）\n"
-            "2. 可疑参数及其可能的攻击面\n"
-            "3. 建议下一步测试的Payload思路\n"
-            "4. 风险等级评估（高/中/低）\n"
+            "You are a security testing expert. Analyze the following HTTP request and provide:\n"
+            "1. What security vulnerabilities this endpoint might have (SQL injection, XSS, SSRF, LFI, command injection, IDOR, etc.)\n"
+            "2. Suspicious parameters and their potential attack surface\n"
+            "3. Suggested payload ideas for the next round of testing\n"
+            "4. Risk level assessment (High/Medium/Low)\n"
             "\n"
-            "请求方法: %s\n"
-            "参数列表: %s\n"
-            "关键Header:\n"
+            "Request method: %s\n"
+            "Parameter list: %s\n"
+            "Key headers:\n"
             "%s\n"
             "\n"
-            "请用中文回答，每条建议附简要理由。\n" % (method, ", ".join(params) if params else "无", headers),
+            "Answer in English, with a brief justification for each recommendation.\n" % (method, ", ".join(params) if params else "none", headers),
             content
         )
 
-        self._run_in_terminal(prompt, "安全分析", url)
+        self._run_in_terminal(prompt, "Security Analysis", url)
 
-    # ==================== 功能 2: 生成 Payload（弹终端） ====================
+    # ==================== Feature 2: Generate Payload ====================
 
     def _do_payload(self):
         msgs = self._get_messages()
         if not msgs:
-            self._callbacks.printOutput("[!] 请先选中一个请求")
+            self._callbacks.printOutput("[!] Please select a request first")
             return
 
         msg = msgs[0]
@@ -400,38 +427,38 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         content = self._get_request_text(msg)
 
         prompt = self._build_prompt_for_hermes(
-            "你是渗透测试Payload生成专家。基于以下HTTP请求，生成针对性的测试Payload：\n"
+            "You are a penetration testing payload generation expert. Based on the following HTTP request, generate targeted test payloads:\n"
             "\n"
-            "请输出格式：\n"
-            "## SQL注入Payload（参数: xxx）\n"
-            "- payload1 | 说明 | 预期检测点\n"
-            "- payload2 | 说明 | 预期检测点\n"
+            "Output format:\n"
+            "## SQL Injection Payloads (parameter: xxx)\n"
+            "- payload1 | explanation | expected detection point\n"
+            "- payload2 | explanation | expected detection point\n"
             "\n"
-            "## XSS Payload（参数: xxx）\n"
+            "## XSS Payloads (parameter: xxx)\n"
             "- ...\n"
             "\n"
-            "## SSRF/命令注入/其他（如适用）\n"
+            "## SSRF / Command Injection / Other (if applicable)\n"
             "- ...\n"
             "\n"
-            "要求：\n"
-            "- Payload 要贴合请求的实际参数名称和上下文\n"
-            "- 每个 Payload 附简明说明\n"
-            "- 优先给出最可能成功的 3-5 个\n"
-            "- 包含对应的 WAF 绕过思路\n"
+            "Requirements:\n"
+            "- Payloads must match the request's actual parameter names and context\n"
+            "- Each payload should have a brief explanation\n"
+            "- Prioritize the 3-5 most likely to succeed\n"
+            "- Include corresponding WAF bypass ideas\n"
             "\n"
-            "请求方法: %s\n"
-            "参数列表: %s\n" % (method, ", ".join(params) if params else "无"),
+            "Request method: %s\n"
+            "Parameter list: %s\n" % (method, ", ".join(params) if params else "none"),
             content
         )
 
-        self._run_in_terminal(prompt, "生成Payload", url)
+        self._run_in_terminal(prompt, "Generate Payload", url)
 
-    # ==================== 功能 3: SQLMap 优化（弹终端） ====================
+    # ==================== Feature 3: SQLMap Optimization ====================
 
     def _do_sqlmap(self):
         msgs = self._get_messages()
         if not msgs:
-            self._callbacks.printOutput("[!] 请先选中一个请求")
+            self._callbacks.printOutput("[!] Please select a request first")
             return
 
         msg = msgs[0]
@@ -440,44 +467,42 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
         params = self._extract_params(msg)
         content = self._get_request_text(msg)
 
-        # 提取 Cookie
         cookie_match = re.search(r'Cookie:\s*(.+?)\r?\n', content, re.I)
         cookie = cookie_match.group(1).strip() if cookie_match else ""
 
         prompt = self._build_prompt_for_hermes(
-            "你是SQL注入专家。分析以下HTTP请求，给出最优的 SQLMap 命令：\n"
+            "You are a SQL injection expert. Analyze the following HTTP request and provide the optimal SQLMap command:\n"
             "\n"
-            "1. 首推命令（完整sqlmap命令，含所有优化参数）\n"
-            "2. 备选命令（不同注入类型）\n"
-            "3. 建议使用的 sqlmap 技术（B/E/U/S/T/Q）及理由\n"
-            "4. 参数中哪些最可能是注入点\n"
-            "5. WAF 检测和绕过建议\n"
+            "1. Primary recommended command (complete sqlmap command with all optimization flags)\n"
+            "2. Alternative commands (different injection types)\n"
+            "3. Recommended sqlmap technique(s) (B/E/U/S/T/Q) and the reasoning\n"
+            "4. Which parameters are most likely injection points\n"
+            "5. WAF detection and bypass suggestions\n"
             "\n"
-            "请求方法: %s\n"
-            "参数: %s\n"
+            "Request method: %s\n"
+            "Parameters: %s\n"
             "Cookie: %s\n"
             "\n"
-            "输出格式示例：\n"
+            "Example output format:\n"
             "```bash\n"
-            "# 首选命令\n"
+            "# Primary command\n"
             "sqlmap -u \"http://...\" --data=\"...\" --cookie=\"...\" --level=3 --risk=2 -p \"param\" --batch --threads=10 --random-agent\n"
-            "```\n" % (method, ", ".join(params) if params else "无", cookie),
+            "```\n" % (method, ", ".join(params) if params else "none", cookie),
             content
         )
 
-        self._run_in_terminal(prompt, "SQLMap优化", url)
+        self._run_in_terminal(prompt, "SQLMap Optimization", url)
 
-    # ==================== 功能 4: 批量审计（弹终端） ====================
+    # ==================== Feature 4: Batch Audit ====================
 
     def _do_batch(self):
         msgs = self._get_messages()
         if not msgs or len(msgs) < 1:
-            self._callbacks.printOutput("[!] 请选中至少一个请求（支持多选）")
+            self._callbacks.printOutput("[!] Please select at least one request (multi-select supported)")
             return
 
         count = len(msgs)
 
-        # 提取所有请求摘要
         all_content = []
         first_url = ""
         for msg in msgs:
@@ -489,32 +514,83 @@ class BurpExtender(IBurpExtender, IContextMenuFactory, ITab):
             lines = content.split("\n")[:5]
             brief = "\n".join(lines)
             all_content.append("--- %s (params: %s) ---\n%s" % (
-                url, ", ".join(params) if params else "无", brief))
+                url, ", ".join(params) if params else "none", brief))
 
         combined = "\n\n".join(all_content)[:5000]
 
         prompt = self._build_prompt_for_hermes(
-            "你是批量安全审计专家。以下是你收到的 %d 个HTTP请求摘要，请：\n"
+            "You are a batch security audit expert. Below are summaries of %d HTTP requests you received. Please:\n"
             "\n"
-            "1. 标记出最可能存在安全漏洞的请求（按风险从高到低排序）\n"
-            "2. 对每个高风险请求，指出可疑参数和可能的漏洞类型\n"
-            "3. 给出优先测试顺序\n"
+            "1. Flag the requests most likely to contain security vulnerabilities (sorted from highest to lowest risk)\n"
+            "2. For each high-risk request, point out the suspicious parameters and likely vulnerability type\n"
+            "3. Suggest a priority testing order\n"
             "\n"
-            "输出格式：\n"
-            "## 高风险 (需优先测试)\n"
-            "1. [URL] → 可疑点: xxx → 可能漏洞: xxx\n"
+            "Output format:\n"
+            "## High Risk (test first)\n"
+            "1. [URL] -> Suspicious point: xxx -> Likely vulnerability: xxx\n"
             "\n"
-            "## 中风险\n"
+            "## Medium Risk\n"
             "...\n"
             "\n"
-            "## 低风险/信息型\n"
+            "## Low Risk / Informational\n"
             "...\n"
             "\n"
-            "## 测试优先级建议\n"
-            "- 优先测试: ...\n"
-            "- 推荐测试顺序: ...\n" % count,
+            "## Suggested Testing Priority\n"
+            "- Test first: ...\n"
+            "- Recommended order: ...\n" % count,
             combined
         )
 
-        label = "批量审计 %d条" % count
+        label = "Batch Audit (%d requests)" % count
         self._run_in_terminal(prompt, label, first_url)
+
+    # ==================== Feature 5: Custom Prompt (new) ====================
+
+    def _do_custom_prompt(self):
+        """
+        Runs the prompt the user wrote in the "Custom Prompt" tab.
+        If the attach checkbox is enabled and a request was previously
+        selected/right-clicked in Burp, that request's content is
+        appended to the prompt as well.
+        """
+        user_text = self._custom_prompt_area.getText()
+        if not user_text or not user_text.strip():
+            self._callbacks.printOutput("[!] Prompt text is empty")
+            self._set_custom_status("Please write the prompt text first.")
+            return
+
+        attach = self._attach_request_checkbox.isSelected()
+        url = "custom-prompt"
+
+        if attach:
+            msgs = self._get_messages()
+            if msgs:
+                msg = msgs[0]
+                url = self._extract_url(msg)
+                method = self._extract_method(msg)
+                params = self._extract_params(msg)
+                headers = self._extract_headers(msg)
+                context = self._get_context()
+                content = self._get_response_text(msg) if context == "response" else self._get_request_text(msg)
+
+                prompt = (
+                    "%s\n\n"
+                    "--- Selected request info from Burp ---\n"
+                    "Method: %s\n"
+                    "Parameters: %s\n"
+                    "Key headers:\n%s\n\n"
+                    "Raw content:\n```\n%s\n```\n" % (
+                        user_text.strip(), method,
+                        ", ".join(params) if params else "none",
+                        headers, content)
+                )
+            else:
+                # User wanted attachment but nothing is selected -> proceed with just their text
+                self._set_custom_status(
+                    "No request was selected in Burp; sent with your text only.")
+                prompt = user_text.strip()
+        else:
+            prompt = user_text.strip()
+
+        self._set_custom_status("Sending to Hermes ...")
+        self._run_in_terminal(prompt, "Custom Prompt", url)
